@@ -16,8 +16,10 @@ log = logging.getLogger(__name__)
 
 # Supported ECDSA curves (for SSH and GPG)
 CURVE_NIST256 = 'nist256p1'
+CURVE_NIST384 = 'nistp384'
+CURVE_NIST521 = 'nistp521'
 CURVE_ED25519 = 'ed25519'
-SUPPORTED_CURVES = {CURVE_NIST256, CURVE_ED25519}
+SUPPORTED_CURVES = {CURVE_NIST256, CURVE_NIST384, CURVE_NIST521, CURVE_ED25519}
 
 # Supported ECDH curves (for GPG)
 ECDH_NIST256 = 'nist256p1'
@@ -30,10 +32,28 @@ SSH_NIST256_KEY_PREFIX = b'ecdsa-sha2-'
 SSH_NIST256_CURVE_NAME = b'nistp256'
 SSH_NIST256_KEY_TYPE = SSH_NIST256_KEY_PREFIX + SSH_NIST256_CURVE_NAME
 SSH_NIST256_CERT_TYPE = SSH_NIST256_KEY_TYPE + SSH_CERT_POSTFIX
+SSH_NIST384_CURVE_NAME = b'nistp384'
+SSH_NIST384_KEY_TYPE = SSH_NIST256_KEY_PREFIX + SSH_NIST384_CURVE_NAME
+SSH_NIST384_CERT_TYPE = SSH_NIST384_KEY_TYPE + SSH_CERT_POSTFIX
+SSH_NIST521_CURVE_NAME = b'nistp521'
+SSH_NIST521_KEY_TYPE = SSH_NIST256_KEY_PREFIX + SSH_NIST521_CURVE_NAME
+SSH_NIST521_CERT_TYPE = SSH_NIST521_KEY_TYPE + SSH_CERT_POSTFIX
 SSH_ED25519_KEY_TYPE = b'ssh-ed25519'
 SSH_ED25519_CERT_TYPE = SSH_ED25519_KEY_TYPE + SSH_CERT_POSTFIX
 SUPPORTED_KEY_TYPES = {SSH_NIST256_KEY_TYPE, SSH_NIST256_CERT_TYPE,
+                       SSH_NIST384_KEY_TYPE, SSH_NIST384_CERT_TYPE,
+                       SSH_NIST521_KEY_TYPE, SSH_NIST521_CERT_TYPE,
                        SSH_ED25519_KEY_TYPE, SSH_ED25519_CERT_TYPE}
+
+# Map SSH key type to (curve class, curve name, hash algorithm).
+_NIST_CURVES = {
+    SSH_NIST256_KEY_TYPE: (ec.SECP256R1, CURVE_NIST256, hashes.SHA256),
+    SSH_NIST256_CERT_TYPE: (ec.SECP256R1, CURVE_NIST256, hashes.SHA256),
+    SSH_NIST384_KEY_TYPE: (ec.SECP384R1, CURVE_NIST384, hashes.SHA384),
+    SSH_NIST384_CERT_TYPE: (ec.SECP384R1, CURVE_NIST384, hashes.SHA384),
+    SSH_NIST521_KEY_TYPE: (ec.SECP521R1, CURVE_NIST521, hashes.SHA512),
+    SSH_NIST521_CERT_TYPE: (ec.SECP521R1, CURVE_NIST521, hashes.SHA512),
+}
 
 
 def fingerprint(blob):
@@ -77,15 +97,18 @@ def parse_pubkey(blob):
 
     result = {'blob': blob, 'type': key_type, 'fingerprint': fp}
 
-    if key_type in (SSH_NIST256_KEY_TYPE, SSH_NIST256_CERT_TYPE):
-        if key_type == SSH_NIST256_CERT_TYPE:
+    if key_type in _NIST_CURVES:
+        curve_class, curve_name_str, hash_alg = _NIST_CURVES[key_type]
+        if key_type in (SSH_NIST256_CERT_TYPE, SSH_NIST384_CERT_TYPE,
+                        SSH_NIST521_CERT_TYPE):
             _nonce = util.read_frame(s)
 
         curve_name = util.read_frame(s)
         log.debug('curve name: %s', curve_name)
         point = util.read_frame(s)
 
-        if key_type == SSH_NIST256_CERT_TYPE:
+        if key_type in (SSH_NIST256_CERT_TYPE, SSH_NIST384_CERT_TYPE,
+                        SSH_NIST521_CERT_TYPE):
             __skip_certificate_fields(s)
         assert s.read() == b''
         _type, point = point[:1], point[1:]
@@ -95,18 +118,19 @@ def parse_pubkey(blob):
         coords = (util.bytes2num(point[:size]), util.bytes2num(point[size:]))
 
         public_key = ec.EllipticCurvePublicKey.from_encoded_point(
-            ec.SECP256R1(), SSH_NIST256_DER_OCTET + point)
+            curve_class(), SSH_NIST256_DER_OCTET + point)
 
-        def ecdsa_verifier(sig, msg):
-            assert len(sig) == 2 * size
-            r = util.bytes2num(sig[:size])
-            s = util.bytes2num(sig[size:])
+        def ecdsa_verifier(sig, msg, _pk=public_key, _size=size,
+                           _hash=hash_alg):
+            assert len(sig) == 2 * _size
+            r = util.bytes2num(sig[:_size])
+            s = util.bytes2num(sig[_size:])
             signature = encode_dss_signature(r, s)
-            public_key.verify(signature, msg, ec.ECDSA(hashes.SHA256()))
-            parts = [sig[:size], sig[size:]]
+            _pk.verify(signature, msg, ec.ECDSA(_hash()))
+            parts = [sig[:_size], sig[_size:]]
             return b''.join([util.frame(b'\x00' + p) for p in parts])
 
-        result.update(point=coords, curve=CURVE_NIST256,
+        result.update(point=coords, curve=curve_name_str,
                       verifier=ecdsa_verifier)
 
     if key_type in (SSH_ED25519_KEY_TYPE, SSH_ED25519_CERT_TYPE):
@@ -154,6 +178,28 @@ def _decompress_nist256(pubkey):
         return None
 
 
+def _decompress_nist384(pubkey):
+    """Load an uncompressed P-384 public key (0x04 || x || y, 97 bytes)."""
+    if len(pubkey) == 97 and pubkey[:1] == b'\x04':
+        try:
+            return ec.EllipticCurvePublicKey.from_encoded_point(
+                ec.SECP384R1(), pubkey)
+        except ValueError:
+            return None
+    return None
+
+
+def _decompress_nist521(pubkey):
+    """Load an uncompressed P-521 public key (0x04 || x || y, 133 bytes)."""
+    if len(pubkey) == 133 and pubkey[:1] == b'\x04':
+        try:
+            return ec.EllipticCurvePublicKey.from_encoded_point(
+                ec.SECP521R1(), pubkey)
+        except ValueError:
+            return None
+    return None
+
+
 def decompress_pubkey(pubkey, curve_name):
     """
     Load public key from the serialized blob.
@@ -161,7 +207,11 @@ def decompress_pubkey(pubkey, curve_name):
     Raise ValueError on parsing error.
     """
     vk = None
-    if len(pubkey) == 33:
+    if len(pubkey) == 97 and curve_name == CURVE_NIST384:
+        vk = _decompress_nist384(pubkey)
+    elif len(pubkey) == 133 and curve_name == CURVE_NIST521:
+        vk = _decompress_nist521(pubkey)
+    elif len(pubkey) == 33:
         decompress = {
             CURVE_NIST256: _decompress_nist256,
             CURVE_ED25519: _decompress_ed25519,
@@ -201,6 +251,30 @@ def serialize_verifying_key(vk):
         blob = b''.join([util.frame(p) for p in parts])
         return key_type, blob
 
+    if (isinstance(vk, ec.EllipticCurvePublicKey) and
+            isinstance(vk.curve, ec.SECP384R1)):
+        curve_name = SSH_NIST384_CURVE_NAME
+        key_blob = vk.public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+        parts = [SSH_NIST384_KEY_TYPE, curve_name, key_blob]
+        key_type = SSH_NIST384_KEY_TYPE
+        blob = b''.join([util.frame(p) for p in parts])
+        return key_type, blob
+
+    if (isinstance(vk, ec.EllipticCurvePublicKey) and
+            isinstance(vk.curve, ec.SECP521R1)):
+        curve_name = SSH_NIST521_CURVE_NAME
+        key_blob = vk.public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+        parts = [SSH_NIST521_KEY_TYPE, curve_name, key_blob]
+        key_type = SSH_NIST521_KEY_TYPE
+        blob = b''.join([util.frame(p) for p in parts])
+        return key_type, blob
+
     raise TypeError('unsupported {!r}'.format(vk))
 
 
@@ -231,6 +305,8 @@ def import_public_key(line):
 
 def get_ecdh_curve_name(signature_curve_name):
     """Return appropriate curve for ECDH for specified signing curve."""
+    if signature_curve_name in (CURVE_NIST384, CURVE_NIST521):
+        raise ValueError('no ECDH curve for {}'.format(signature_curve_name))
     return {
         CURVE_NIST256: ECDH_NIST256,
         CURVE_ED25519: ECDH_CURVE25519,

@@ -66,8 +66,39 @@ class Trezor(interface.Device):
         """One session is cached."""
         pass
 
+    def _sign_identity(self, identity, blob):
+        """Call SignIdentity on the device; return the raw result."""
+        curve_name = identity.get_curve_name(ecdh=False)
+        try:
+            return sign_identity(
+                self.session,
+                identity=self._identity_proto(identity),
+                challenge_hidden=blob,
+                challenge_visual='',
+                ecdsa_curve_name=curve_name)
+        except TrezorFailure as e:
+            msg = '{} error: {}'.format(self, e)
+            log.debug(msg, exc_info=True)
+            raise interface.DeviceError(msg)
+
     def pubkey(self, identity, ecdh=False):
         """Return public key."""
+        if identity.curve_name in (formats.CURVE_NIST384,
+                                   formats.CURVE_NIST521):
+            # P-384/P-521 keys have no BIP32 path; the device derives
+            # them from the seed and identity hash. Ask for the public
+            # key via SignIdentity with an empty challenge.
+            if ecdh:
+                raise interface.DeviceError(
+                    'no ECDH for {}'.format(identity.curve_name))
+            log.debug('"%s" getting %s public key from %s',
+                      identity.to_string(), identity.curve_name, self)
+            result = self._sign_identity(identity, b'')
+            log.debug('result: %s', result)
+            assert len(result.public_key) in (97, 133)
+            return formats.decompress_pubkey(
+                pubkey=bytes(result.public_key),
+                curve_name=identity.curve_name)
         curve_name = identity.get_curve_name(ecdh=ecdh)
         log.debug('"%s" getting public key (%s) from %s',
                   identity.to_string(), curve_name, self)
@@ -96,21 +127,17 @@ class Trezor(interface.Device):
         curve_name = identity.get_curve_name(ecdh=False)
         log.debug('"%s" signing %r (%s) on %s',
                   identity.to_string(), blob, curve_name, self)
-        try:
-            result = sign_identity(
-                self.session,
-                identity=self._identity_proto(identity),
-                challenge_hidden=blob,
-                challenge_visual='',
-                ecdsa_curve_name=curve_name)
-            log.debug('result: %s', result)
-            assert len(result.signature) == 65
-            assert result.signature[:1] == b'\x00'
-            return bytes(result.signature[1:]), bytes(result.public_key)
-        except TrezorFailure as e:
-            msg = '{} error: {}'.format(self, e)
-            log.debug(msg, exc_info=True)
-            raise interface.DeviceError(msg)
+        result = self._sign_identity(identity, blob)
+        log.debug('result: %s', result)
+        if identity.curve_name in (formats.CURVE_NIST384,
+                                   formats.CURVE_NIST521):
+            # Raw r || s (48/66 bytes each); public key is uncompressed.
+            assert len(result.signature) in (96, 132)
+            assert len(result.public_key) in (97, 133)
+            return bytes(result.signature), bytes(result.public_key)
+        assert len(result.signature) == 65
+        assert result.signature[:1] == b'\x00'
+        return bytes(result.signature[1:]), bytes(result.public_key)
 
     def ecdh(self, identity, pubkey):
         """Get shared session key using Elliptic Curve Diffie-Hellman."""
