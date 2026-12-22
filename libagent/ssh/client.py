@@ -13,6 +13,8 @@ log = logging.getLogger(__name__)
 SUPPORTED_CERT_TYPES = {
     formats.SSH_ED25519_CERT_TYPE,
     formats.SSH_NIST256_CERT_TYPE,
+    formats.SSH_NIST384_CERT_TYPE,
+    formats.SSH_NIST521_CERT_TYPE,
 }
 
 
@@ -74,7 +76,9 @@ def parse_ssh_blob(data):
             # https://github.com/openssh/openssh-portable/blob/master/sshkey.c
             res['key_type'] = first_frame
             res['nonce'] = util.read_frame(i)
-            if first_frame == formats.SSH_NIST256_CERT_TYPE:
+            if first_frame in (formats.SSH_NIST256_CERT_TYPE,
+                               formats.SSH_NIST384_CERT_TYPE,
+                               formats.SSH_NIST521_CERT_TYPE):
                 res['curve'] = util.read_frame(i)
             res['pubkey'] = util.read_frame(i)
             res['serial_number'] = util.recv(i, '>Q')
@@ -98,7 +102,10 @@ def parse_ssh_blob(data):
             public_key = util.read_frame(i)
             res['public_key'] = formats.parse_pubkey(public_key)
             if res['auth'] == b'publickey-hostbound-v00@openssh.com':
-                res['server_host_key'] = formats.parse_pubkey(util.read_frame(i))
+                # Host key can be any type (e.g. ssh-mldsa44-ed25519); only
+                # logged here, never verified, so keep it raw instead of
+                # parsing it as a client key.
+                res['server_host_key'] = util.read_frame(i)
 
     unparsed = i.read()
     if unparsed:
