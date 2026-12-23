@@ -32,7 +32,11 @@ class Client:
             for i in identities:
                 vk = self.device.pubkey(identity=i)
                 label = i.to_string()
-                pubkey = formats.export_public_key(vk=vk, label=label)
+                if isinstance(vk, (bytes, bytearray)):
+                    # ML-DSA-87/P-384: already a complete SSH blob.
+                    pubkey = formats.export_hybrid_public_key(bytes(vk), label)
+                else:
+                    pubkey = formats.export_public_key(vk=vk, label=label)
                 pubkeys.append(pubkey)
         return pubkeys
 

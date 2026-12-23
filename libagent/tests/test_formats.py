@@ -1,8 +1,11 @@
 import binascii
+import hashlib
 
 import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa, utils
 
-from .. import formats
+from .. import formats, util
 
 
 def test_fingerprint():
@@ -192,3 +195,54 @@ def test_get_ecdh_curve_name():
 
     assert (formats.ECDH_CURVE25519 ==
             formats.get_ecdh_curve_name(formats.CURVE_ED25519))
+
+    with pytest.raises(ValueError):
+        formats.get_ecdh_curve_name(formats.CURVE_MLDSA87_P384)
+
+
+def _mpint(value):
+    data = value.to_bytes((value.bit_length() + 8) // 8, 'big')
+    return util.frame(data)
+
+
+def test_mldsa87_p384():
+    if mldsa is None:
+        pytest.skip('ML-DSA-87 requires cryptography >= 46')
+    ml_sk = mldsa.MLDSA87PrivateKey.from_seed_bytes(bytes(range(32)))
+    ml_pk = ml_sk.public_key().public_bytes_raw()
+    assert len(ml_pk) == formats.MLDSA87_PUBLIC_KEY_SIZE
+    ecdsa_sk = ec.derive_private_key(42, ec.SECP384R1())
+    point = ecdsa_sk.public_key().public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint)
+    blob = util.frame(formats.SSH_MLDSA87_P384_KEY_TYPE) + util.frame(
+        ml_pk + util.frame(point))
+    assert len(blob) == 2717
+
+    msg = b'hello composite'
+    label = formats.MLDSA87_P384_HYBRID_LABEL
+    rep = (formats.MLDSA87_P384_HYBRID_PREFIX + label + b'\x00' +
+           hashlib.sha512(msg).digest())
+    ml_sig = ml_sk.sign(rep, label)
+    assert len(ml_sig) == formats.MLDSA87_SIGNATURE_SIZE
+    r, s = utils.decode_dss_signature(
+        ecdsa_sk.sign(rep, ec.ECDSA(hashes.SHA384())))
+    inner = ml_sig + _mpint(r) + _mpint(s)
+    sig = util.frame(formats.SSH_MLDSA87_P384_KEY_TYPE) + util.frame(inner)
+
+    key = formats.parse_pubkey(blob)
+    assert key['type'] == formats.SSH_MLDSA87_P384_KEY_TYPE
+    assert key['curve'] == formats.CURVE_MLDSA87_P384
+    assert key['verifier'](sig=sig, msg=msg) == inner
+
+    # Exported text round-trips through import_public_key.
+    text = formats.export_hybrid_public_key(blob, 'home')
+    imported = formats.import_public_key(text)
+    assert imported['blob'] == blob
+    assert imported['verifier'](sig=sig, msg=msg) == inner
+
+    # Tampering with either component or the message is rejected.
+    with pytest.raises(Exception):  # noqa: B902 - any verify error
+        key['verifier'](sig=sig, msg=msg + b'x')
+    with pytest.raises(Exception):
+        key['verifier'](sig=sig[:-1] + bytes([sig[-1] ^ 1]), msg=msg)

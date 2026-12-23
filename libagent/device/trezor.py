@@ -83,6 +83,16 @@ class Trezor(interface.Device):
 
     def pubkey(self, identity, ecdh=False):
         """Return public key."""
+        if identity.curve_name == formats.CURVE_MLDSA87_P384:
+            # The device returns the complete SSH blob
+            # (frame(name) || frame(ML-DSA-87 pk || frame(P-384 point))).
+            if ecdh:
+                raise interface.DeviceError(
+                    'no ECDH for {}'.format(identity.curve_name))
+            result = self._sign_identity(identity, b'')
+            assert len(result.public_key) == 2717
+            assert len(result.signature) == 0
+            return bytes(result.public_key)
         if identity.curve_name in (formats.CURVE_NIST384,
                                    formats.CURVE_NIST521):
             # P-384/P-521 keys have no BIP32 path; the device derives
@@ -129,6 +139,11 @@ class Trezor(interface.Device):
                   identity.to_string(), blob, curve_name, self)
         result = self._sign_identity(identity, blob)
         log.debug('result: %s', result)
+        if identity.curve_name == formats.CURVE_MLDSA87_P384:
+            # Complete SSH blobs, both components already encoded.
+            assert len(result.public_key) == 2717
+            assert 0 < len(result.signature) <= 4757
+            return bytes(result.signature), bytes(result.public_key)
         if identity.curve_name in (formats.CURVE_NIST384,
                                    formats.CURVE_NIST521):
             # Raw r || s (48/66 bytes each); public key is uncompressed.
