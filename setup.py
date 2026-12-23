@@ -19,7 +19,7 @@ setup(
     ],
     install_requires=[
         'bech32>=1.2.0',
-        'cryptography>=3.4.6',
+        'cryptography>=46.0',  # ML-DSA-87 support
         'docutils>=0.14',
         'python-daemon>=2.3.0',
         'wheel>=0.32.3',
