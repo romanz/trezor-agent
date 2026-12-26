@@ -1,6 +1,7 @@
 """TREZOR-related code (see https://trezor.io/)."""
 
 import logging
+from contextlib import contextmanager
 
 from trezorlib.btc import get_public_node
 from trezorlib.client import PassphraseSetting, get_default_client
@@ -66,19 +67,33 @@ class Trezor(interface.Device):
         """One session is cached."""
         pass
 
+    @contextmanager
+    def _handle_errors(self):
+        try:
+            yield
+        except TrezorFailure as e:
+            msg = '{} error: {}'.format(self, e)
+            log.debug(msg, exc_info=True)
+            raise interface.DeviceError(msg)
+        except Exception:
+            log.warning('%s invalidated', self.__class__._session)
+            self.__class__._session = None
+            raise
+
     def pubkey(self, identity, ecdh=False):
         """Return public key."""
         curve_name = identity.get_curve_name(ecdh=ecdh)
         log.debug('"%s" getting public key (%s) from %s',
                   identity.to_string(), curve_name, self)
         addr = identity.get_bip32_address(ecdh=ecdh)
-        result = get_public_node(
-            self.session,
-            n=addr,
-            ecdsa_curve_name=curve_name)
-        log.debug('result: %s', result)
-        pubkey = bytes(result.node.public_key)
-        return formats.decompress_pubkey(pubkey=pubkey, curve_name=identity.curve_name)
+        with self._handle_errors():
+            result = get_public_node(
+                self.session,
+                n=addr,
+                ecdsa_curve_name=curve_name)
+            log.debug('result: %s', result)
+            pubkey = bytes(result.node.public_key)
+            return formats.decompress_pubkey(pubkey=pubkey, curve_name=identity.curve_name)
 
     def _identity_proto(self, identity):
         result = IdentityType()
@@ -96,7 +111,8 @@ class Trezor(interface.Device):
         curve_name = identity.get_curve_name(ecdh=False)
         log.debug('"%s" signing %r (%s) on %s',
                   identity.to_string(), blob, curve_name, self)
-        try:
+
+        with self._handle_errors():
             result = sign_identity(
                 self.session,
                 identity=self._identity_proto(identity),
@@ -107,10 +123,6 @@ class Trezor(interface.Device):
             assert len(result.signature) == 65
             assert result.signature[:1] == b'\x00'
             return bytes(result.signature[1:]), bytes(result.public_key)
-        except TrezorFailure as e:
-            msg = '{} error: {}'.format(self, e)
-            log.debug(msg, exc_info=True)
-            raise interface.DeviceError(msg)
 
     def ecdh(self, identity, pubkey):
         """Get shared session key using Elliptic Curve Diffie-Hellman."""
@@ -122,7 +134,8 @@ class Trezor(interface.Device):
         curve_name = identity.get_curve_name(ecdh=True)
         log.debug('"%s" shared session key (%s) for %r from %s',
                   identity.to_string(), curve_name, pubkey, self)
-        try:
+
+        with self._handle_errors():
             result = get_ecdh_session_key(
                 self.session,
                 identity=self._identity_proto(identity),
@@ -136,7 +149,3 @@ class Trezor(interface.Device):
                 self_pubkey = bytes(self_pubkey[1:])
 
             return bytes(result.session_key), self_pubkey
-        except TrezorFailure as e:
-            msg = '{} error: {}'.format(self, e)
-            log.debug(msg, exc_info=True)
-            raise interface.DeviceError(msg)
